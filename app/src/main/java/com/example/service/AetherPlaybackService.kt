@@ -24,7 +24,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 class AetherPlaybackService : Service() {
 
@@ -79,7 +81,16 @@ class AetherPlaybackService : Service() {
         } catch (_: Exception) {}
     }
 
-    private fun updateMediaSession(track: S3AudioTrack?, isPlaying: Boolean, durationMs: Long, positionMs: Long) {
+    private var lastMetadataTrackKey: String? = null
+    private var lastMetadataDurationMs: Long = -1L
+
+    private fun updateMediaSession(
+        track: S3AudioTrack?,
+        isPlaying: Boolean,
+        durationMs: Long,
+        positionMs: Long,
+        playbackSpeed: Float = 1.0f
+    ) {
         val session = mediaSession ?: return
         try {
             val playbackState = PlaybackState.Builder()
@@ -95,19 +106,24 @@ class AetherPlaybackService : Service() {
                 .setState(
                     if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
                     positionMs,
-                    if (isPlaying) 1.0f else 0.0f
+                    if (isPlaying) playbackSpeed else 0.0f
                 )
                 .build()
             session.setPlaybackState(playbackState)
 
             if (track != null) {
-                val metadata = MediaMetadata.Builder()
-                    .putString(MediaMetadata.METADATA_KEY_TITLE, track.title)
-                    .putString(MediaMetadata.METADATA_KEY_ARTIST, track.artistOrProject)
-                    .putString(MediaMetadata.METADATA_KEY_ALBUM, track.bucketName)
-                    .putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs)
-                    .build()
-                session.setMetadata(metadata)
+                val trackId = "${track.bucketName}:${track.key}"
+                if (trackId != lastMetadataTrackKey || durationMs != lastMetadataDurationMs) {
+                    lastMetadataTrackKey = trackId
+                    lastMetadataDurationMs = durationMs
+                    val metadata = MediaMetadata.Builder()
+                        .putString(MediaMetadata.METADATA_KEY_TITLE, track.title)
+                        .putString(MediaMetadata.METADATA_KEY_ARTIST, track.artistOrProject)
+                        .putString(MediaMetadata.METADATA_KEY_ALBUM, track.bucketName)
+                        .putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs)
+                        .build()
+                    session.setMetadata(metadata)
+                }
             }
         } catch (_: Exception) {}
     }
@@ -129,7 +145,13 @@ class AetherPlaybackService : Service() {
                 val state = engine?.playerState?.value
                 val currentTrack = state?.currentTrack
                 val isPlaying = state?.status == PlaybackStatus.PLAYING
-                updateMediaSession(currentTrack, isPlaying, state?.durationMs ?: 0L, state?.currentPositionMs ?: 0L)
+                updateMediaSession(
+                    currentTrack,
+                    isPlaying,
+                    state?.durationMs ?: 0L,
+                    state?.currentPositionMs ?: 0L,
+                    state?.playbackSpeed ?: 1.0f
+                )
                 val notification = buildNotification(currentTrack, isPlaying)
                 startInForeground(notification)
             }
@@ -166,52 +188,96 @@ class AetherPlaybackService : Service() {
                     return@collectLatest
                 }
 
-                engine.playerState.collectLatest { state ->
-                    val track = state.currentTrack
-                    if (track == null) {
-                        stopForegroundService()
-                        return@collectLatest
-                    }
+                var lastNotifTrackId: String? = null
+                var lastNotifIsPlaying: Boolean? = null
 
-                    when (state.status) {
-                        PlaybackStatus.PLAYING,
-                        PlaybackStatus.BUFFERING,
-                        PlaybackStatus.CONNECTING -> {
-                            updateMediaSession(track, isPlaying = true, durationMs = state.durationMs, positionMs = state.currentPositionMs)
-                            val notif = buildNotification(track, isPlaying = true)
-                            startInForeground(notif)
-                        }
-                        PlaybackStatus.PAUSED -> {
-                            updateMediaSession(track, isPlaying = false, durationMs = state.durationMs, positionMs = state.currentPositionMs)
-                            val notif = buildNotification(track, isPlaying = false)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                stopForeground(STOP_FOREGROUND_DETACH)
-                            } else {
-                                @Suppress("DEPRECATION")
-                                stopForeground(false)
-                            }
-                            notificationManager.notify(NOTIFICATION_ID, notif)
-                        }
-                        PlaybackStatus.IDLE,
-                        PlaybackStatus.ERROR -> {
-                            updateMediaSession(track, isPlaying = false, durationMs = 0L, positionMs = 0L)
+                // Only react to meaningful track, status, duration, speed, or explicit seek jumps (> 2s)
+                engine.playerState
+                    .distinctUntilChanged { old, new ->
+                        old.currentTrack?.key == new.currentTrack?.key &&
+                            old.currentTrack?.bucketName == new.currentTrack?.bucketName &&
+                            old.status == new.status &&
+                            old.durationMs == new.durationMs &&
+                            old.playbackSpeed == new.playbackSpeed &&
+                            old.isScrubbing == new.isScrubbing &&
+                            abs(new.currentPositionMs - old.currentPositionMs) < 2000L
+                    }
+                    .collectLatest { state ->
+                        val track = state.currentTrack
+                        if (track == null) {
+                            lastNotifTrackId = null
+                            lastNotifIsPlaying = null
                             stopForegroundService()
+                            return@collectLatest
+                        }
+
+                        val trackId = "${track.bucketName}:${track.key}"
+                        when (state.status) {
+                            PlaybackStatus.PLAYING,
+                            PlaybackStatus.BUFFERING,
+                            PlaybackStatus.CONNECTING -> {
+                                updateMediaSession(
+                                    track = track,
+                                    isPlaying = true,
+                                    durationMs = state.durationMs,
+                                    positionMs = state.currentPositionMs,
+                                    playbackSpeed = state.playbackSpeed
+                                )
+                                if (lastNotifTrackId != trackId || lastNotifIsPlaying != true) {
+                                    lastNotifTrackId = trackId
+                                    lastNotifIsPlaying = true
+                                    val notif = buildNotification(track, isPlaying = true)
+                                    startInForeground(notif)
+                                }
+                            }
+                            PlaybackStatus.PAUSED -> {
+                                updateMediaSession(
+                                    track = track,
+                                    isPlaying = false,
+                                    durationMs = state.durationMs,
+                                    positionMs = state.currentPositionMs,
+                                    playbackSpeed = state.playbackSpeed
+                                )
+                                if (lastNotifTrackId != trackId || lastNotifIsPlaying != false) {
+                                    lastNotifTrackId = trackId
+                                    lastNotifIsPlaying = false
+                                    val notif = buildNotification(track, isPlaying = false)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                        stopForeground(STOP_FOREGROUND_DETACH)
+                                    } else {
+                                        @Suppress("DEPRECATION")
+                                        stopForeground(false)
+                                    }
+                                    notificationManager.notify(NOTIFICATION_ID, notif)
+                                }
+                            }
+                            PlaybackStatus.IDLE,
+                            PlaybackStatus.ERROR -> {
+                                lastNotifTrackId = null
+                                lastNotifIsPlaying = null
+                                updateMediaSession(track, isPlaying = false, durationMs = 0L, positionMs = 0L)
+                                stopForegroundService()
+                            }
                         }
                     }
-                }
             }
         }
     }
 
     private fun startInForeground(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: Exception) {
+            // Gracefully handle Android 12+ ForegroundServiceStartNotAllowedException if triggered in background
+            runCatching { notificationManager.notify(NOTIFICATION_ID, notification) }
         }
     }
 

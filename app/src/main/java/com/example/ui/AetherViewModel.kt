@@ -98,7 +98,43 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     private val db = AetherDatabase.getInstance(application)
     private val repository = S3AudioRepository(db.trackDao(), db.bucketDao(), viewModelScope)
     private val preferences = com.example.data.local.AetherPreferences(application)
+    private val audioCacheManager = com.example.data.local.AudioCacheManager(application)
     val audioEngine = AetherAudioEngine.getInstance(application)
+
+    private fun resolveFreshStreamUrl(track: S3AudioTrack): String {
+        val settings = _syncSettings.value
+        val bucketMatch = allBuckets.value.firstOrNull {
+            it.bucketName.equals(track.bucketName, ignoreCase = true)
+        }
+        val endpoint = bucketMatch?.endpoint?.takeIf { it.isNotBlank() } ?: settings.endpoint
+        if (endpoint.isBlank()) return track.streamUrl
+
+        val region = bucketMatch?.region?.takeIf { it.isNotBlank() } ?: settings.region
+        val usePathStyle = bucketMatch?.usePathStyle ?: settings.usePathStyle
+        val useTls = bucketMatch?.useSsl ?: settings.isTlsEncrypted
+        val accessKey = bucketMatch?.accessKey ?: settings.accessKeyId
+        val secretKey = bucketMatch?.secretKey ?: settings.secretAccessKey
+        val sessionToken = bucketMatch?.sessionToken ?: settings.sessionToken
+        val isPublic = if (bucketMatch != null) bucketMatch.accessKey.isNullOrBlank() else settings.isPublicAccess
+
+        return repository.remoteService.buildPlayableStreamUrl(
+            bucketName = track.bucketName,
+            endpoint = endpoint,
+            key = track.key,
+            usePathStyle = usePathStyle,
+            useTls = useTls,
+            region = region,
+            accessKeyId = accessKey,
+            secretAccessKey = secretKey,
+            sessionToken = sessionToken,
+            isPublicAccess = isPublic
+        )
+    }
+
+    private suspend fun refreshCacheSizeBytes() {
+        val sizeBytes = audioCacheManager.calculateCacheSizeBytes()
+        _syncSettings.update { it.copy(cachedSizeBytes = sizeBytes) }
+    }
 
     val playerState: StateFlow<PlayerState> = audioEngine.playerState
 
@@ -534,6 +570,15 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }.stateIn(viewModelScope, SharingStarted.Eagerly, preferences.monitoredPlaylistPrefix ?: "")
 
     init {
+        // Wire dynamic URL signing (prevents 24h presigned URL expiry) and real local cache lookup
+        audioEngine.setStreamUrlResolver { track -> resolveFreshStreamUrl(track) }
+        audioEngine.setCacheFileResolver { track -> audioCacheManager.getCachedFile(track) }
+
+        // Measure actual local audio cache usage on launch
+        viewModelScope.launch {
+            refreshCacheSizeBytes()
+        }
+
         // Continuously record queued tracks so manual playlist actions don't get falsely re-detected
         viewModelScope.launch {
             playlistQueue.collect { queue ->
@@ -744,7 +789,24 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleCacheLocally(track: S3AudioTrack) {
         viewModelScope.launch {
-            repository.toggleCacheLocally(track.id, track.isCachedLocally)
+            val currentlyCached = track.isCachedLocally || audioCacheManager.isCached(track)
+            if (currentlyCached) {
+                audioCacheManager.removeCachedTrack(track)
+                repository.setCachedLocally(track.id, false)
+                refreshCacheSizeBytes()
+                _toastEvent.emit("已删除本地缓存: ${track.title}")
+            } else {
+                _toastEvent.emit("正在缓存到本地: ${track.title}...")
+                val downloadUrl = resolveFreshStreamUrl(track)
+                val result = audioCacheManager.cacheTrack(track, downloadUrl)
+                result.onSuccess {
+                    repository.setCachedLocally(track.id, true)
+                    refreshCacheSizeBytes()
+                    _toastEvent.emit("已下载到本地缓存: ${track.title}")
+                }.onFailure { ex ->
+                    _toastEvent.emit("本地缓存失败: ${ex.message ?: "网络异常"}")
+                }
+            }
         }
     }
 
@@ -844,8 +906,11 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             val latency = System.currentTimeMillis() - startTime
             _syncSettings.update { it.copy(isPinging = false) }
 
-            result.onSuccess {
-                _toastEvent.emit("S3 远端连接正常 · 延迟: ${latency}ms · 端点 [$endpoint] 存储桶 [$bucketName] 握手成功")
+            result.onSuccess { listRes ->
+                val actualLatency = if (listRes.latencyMs > 0) listRes.latencyMs else latency.toInt()
+                val regionEdge = "${region.trim().ifBlank { "default" }} (${endpoint.trim().removePrefix("https://").removePrefix("http://")})"
+                audioEngine.updateRealNetworkTelemetry(actualLatency, regionEdge)
+                _toastEvent.emit("S3 远端连接正常 · 延迟: ${actualLatency}ms · 端点 [$endpoint] 存储桶 [$bucketName] 握手成功")
             }.onFailure { ex ->
                 _toastEvent.emit("S3 握手失败: ${ex.message}")
             }
@@ -854,15 +919,27 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearCache() {
         viewModelScope.launch {
-            _syncSettings.update { it.copy(cachedSizeBytes = 0L) }
-            _toastEvent.emit("已清理临时分块缓冲区。")
+            val freedBytes = audioCacheManager.clearAllCache()
+            repository.clearAllCachedFlags()
+            refreshCacheSizeBytes()
+            val freedMb = freedBytes / (1024.0 * 1024.0)
+            _toastEvent.emit(String.format("已清理本地音频缓存，释放 %.2f MB 空间", freedMb))
         }
     }
 
     fun exportM3u8() {
         viewModelScope.launch {
-            val b = syncSettings.value.currentBucketName.ifBlank { "audio" }
-            _toastEvent.emit("已生成包含预签名 URL 的 \"s3-$b.m3u8\" 播放列表")
+            val targetTracks = playlistQueue.value.ifEmpty { browserTracks.value }
+            val result = com.example.util.PlaylistExporter.exportM3u8(
+                context = getApplication(),
+                tracks = targetTracks,
+                urlResolver = ::resolveFreshStreamUrl
+            )
+            result.onSuccess { file ->
+                _toastEvent.emit("已导出 ${targetTracks.size} 首曲目至 ${file.name}")
+            }.onFailure { ex ->
+                _toastEvent.emit("导出 M3U8 失败: ${ex.message ?: "存储写入异常"}")
+            }
         }
     }
 
@@ -1342,6 +1419,13 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
         _isScanning.value = false
         result.onSuccess { listResult ->
+            if (listResult.latencyMs > 0) {
+                val cleanHost = settings.endpoint.trim().removePrefix("https://").removePrefix("http://")
+                audioEngine.updateRealNetworkTelemetry(
+                    latencyMs = listResult.latencyMs,
+                    regionEdge = "${settings.region} ($cleanHost)"
+                )
+            }
             if (listResult.commonPrefixes.isNotEmpty()) {
                 _customFolders.update { current ->
                     val updated = (current + listResult.commonPrefixes).toSet()
@@ -1381,8 +1465,22 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     fun batchPresign() {
         viewModelScope.launch {
-            val count = browserTracks.value.size
-            _toastEvent.emit("已为当前目录 $count 个对象生成 24 小时有效预签名直链")
+            val tracks = browserTracks.value
+            if (tracks.isEmpty()) {
+                _toastEvent.emit("当前目录暂无可生成直链的音频对象")
+                return@launch
+            }
+            val urls = tracks.joinToString("\n") { resolveFreshStreamUrl(it) }
+            val copied = com.example.util.PlaylistExporter.copyToClipboard(
+                getApplication(),
+                "S3 Presigned URLs",
+                urls
+            )
+            if (copied) {
+                _toastEvent.emit("已生成并复制当前目录 ${tracks.size} 个对象的 24 小时预签名直链")
+            } else {
+                _toastEvent.emit("生成预签名直链失败：剪贴板不可用")
+            }
         }
     }
 
@@ -1502,24 +1600,44 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     fun batchCacheSelected(cache: Boolean) {
         viewModelScope.launch {
-            val selectedIds = _selectedTrackIds.value
-            selectedIds.forEach { id ->
-                repository.toggleCacheLocally(id, !cache)
-            }
-            val actionStr = if (cache) "已下载到本地缓存" else "已清除本地缓存"
-            _toastEvent.emit("已批量对 ${selectedIds.size} 个对象$actionStr")
+            val selectedTracks = browserTracks.value.filter { it.id in _selectedTrackIds.value }
             _isSelectionMode.value = false
             _selectedTrackIds.value = emptySet()
+            if (selectedTracks.isEmpty()) return@launch
+
+            if (cache) {
+                _toastEvent.emit("正在批量下载 ${selectedTracks.size} 个音频到本地缓存...")
+                var successCount = 0
+                selectedTracks.forEach { track ->
+                    val res = audioCacheManager.cacheTrack(track, resolveFreshStreamUrl(track))
+                    if (res.isSuccess) {
+                        repository.setCachedLocally(track.id, true)
+                        successCount++
+                    }
+                }
+                refreshCacheSizeBytes()
+                _toastEvent.emit("批量缓存完成：成功 $successCount / ${selectedTracks.size} 个对象")
+            } else {
+                selectedTracks.forEach { track ->
+                    audioCacheManager.removeCachedTrack(track)
+                    repository.setCachedLocally(track.id, false)
+                }
+                refreshCacheSizeBytes()
+                _toastEvent.emit("已清除选中的 ${selectedTracks.size} 个对象的本地缓存")
+            }
         }
     }
 
     fun batchDeleteSelected() {
         viewModelScope.launch {
-            val selectedIds = _selectedTrackIds.value
-            selectedIds.forEach { id ->
-                repository.deleteTrack(id)
+            val selectedTracks = browserTracks.value.filter { it.id in _selectedTrackIds.value }
+            selectedTracks.forEach { track ->
+                audioCacheManager.removeCachedTrack(track)
+                audioEngine.removeFromQueue(track)
+                repository.deleteTrack(track.id)
             }
-            _toastEvent.emit("已从存储桶移除选中的 ${selectedIds.size} 个音频对象")
+            refreshCacheSizeBytes()
+            _toastEvent.emit("已从本地列表移除 ${selectedTracks.size} 个对象（云端 S3 文件未删除）")
             _isSelectionMode.value = false
             _selectedTrackIds.value = emptySet()
         }
@@ -1527,10 +1645,22 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     fun batchPresignSelected() {
         viewModelScope.launch {
-            val count = _selectedTrackIds.value.size.coerceAtLeast(1)
-            _toastEvent.emit("已为选中的 $count 个对象生成 24 小时预签名直链")
+            val selectedTracks = browserTracks.value.filter { it.id in _selectedTrackIds.value }
             _isSelectionMode.value = false
             _selectedTrackIds.value = emptySet()
+            if (selectedTracks.isEmpty()) return@launch
+
+            val urls = selectedTracks.joinToString("\n") { resolveFreshStreamUrl(it) }
+            val copied = com.example.util.PlaylistExporter.copyToClipboard(
+                getApplication(),
+                "S3 Presigned URLs",
+                urls
+            )
+            if (copied) {
+                _toastEvent.emit("已生成并复制 ${selectedTracks.size} 个对象的 24 小时预签名直链")
+            } else {
+                _toastEvent.emit("复制预签名直链失败：剪贴板不可用")
+            }
         }
     }
 
@@ -1557,7 +1687,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                     updated
                 }
                 _isNewFolderDialogVisible.value = false
-                _toastEvent.emit("已新建 S3 目录前缀: $full")
+                _toastEvent.emit("已新建本地目录索引前缀: $full")
             }
         }
     }
@@ -1570,33 +1700,35 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         storageClass: String
     ) {
         viewModelScope.launch {
-            val currentBucket = _selectedBucketName.value ?: syncSettings.value.currentBucketName.ifBlank { "default-bucket" }
+            val currentBucket = _selectedBucketName.value?.takeIf { it != "ALL" }
+                ?: syncSettings.value.currentBucketName.ifBlank { "default-bucket" }
             val cleanTitle = title.trim().ifBlank { "new_audio_recording" }
             val cleanFormat = format.trim().uppercase().removePrefix(".")
             val key = "${_currentPrefix.value}$cleanTitle.${cleanFormat.lowercase()}"
             val sizeBytes = (sizeMb * 1024 * 1024).toLong()
             val durationMs = durationSec * 1000L
 
-            val newTrack = S3AudioTrack(
+            val draftTrack = S3AudioTrack(
                 bucketName = currentBucket,
                 key = key,
                 title = "$cleanTitle.${cleanFormat.lowercase()}",
-                artistOrProject = "手动上传 / PutObject · ${_currentPrefix.value}",
+                artistOrProject = "S3 远端对象 · $currentBucket",
                 format = cleanFormat,
                 sampleRate = if (cleanFormat == "FLAC") "96kHz / 24-Bit" else "48kHz / 24-Bit",
                 channels = "2.0 Stereo",
                 sizeBytes = sizeBytes,
                 durationMs = durationMs,
-                etag = "\"${System.currentTimeMillis().toString(16)}s3md5\"",
+                etag = "\"${System.currentTimeMillis().toString(16)}\"",
                 storageClass = storageClass,
-                streamUrl = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3",
+                streamUrl = "",
                 isCachedLocally = false,
                 isFavorite = false,
                 lastModified = "刚刚"
             )
-            repository.addTrack(newTrack)
+            val signedUrl = resolveFreshStreamUrl(draftTrack)
+            repository.addTrack(draftTrack.copy(streamUrl = signedUrl))
             _isUploadDialogVisible.value = false
-            _toastEvent.emit("PutObject 上传成功 · 已写入 s3://$currentBucket/$key")
+            _toastEvent.emit("已添加本地对象索引 s3://$currentBucket/$key")
         }
     }
 
@@ -1609,23 +1741,45 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteTrack(track: S3AudioTrack) {
         viewModelScope.launch {
+            audioCacheManager.removeCachedTrack(track)
+            audioEngine.removeFromQueue(track)
             repository.deleteTrack(track.id)
+            refreshCacheSizeBytes()
             if (_selectedTrackForDetails.value?.id == track.id) {
                 _selectedTrackForDetails.value = null
             }
-            _toastEvent.emit("已从存储桶移除: ${track.title}")
+            _toastEvent.emit("已从本地列表移除: ${track.title}（云端 S3 对象未删除）")
         }
     }
 
     fun copyTrackPresignedUrl(track: S3AudioTrack) {
         viewModelScope.launch {
-            _toastEvent.emit("已生成并复制 24 小时预签名直链: ${track.title}")
+            val freshUrl = resolveFreshStreamUrl(track)
+            val copied = com.example.util.PlaylistExporter.copyToClipboard(
+                getApplication(),
+                "S3 Presigned URL",
+                freshUrl
+            )
+            if (copied) {
+                _toastEvent.emit("已生成并复制 24 小时预签名直链: ${track.title}")
+            } else {
+                _toastEvent.emit("复制预签名直链失败：剪贴板不可用")
+            }
         }
     }
 
     fun copyTrackS3Uri(track: S3AudioTrack) {
         viewModelScope.launch {
-            _toastEvent.emit("已复制 S3 URI: ${track.fullS3Uri}")
+            val copied = com.example.util.PlaylistExporter.copyToClipboard(
+                getApplication(),
+                "S3 URI",
+                track.fullS3Uri
+            )
+            if (copied) {
+                _toastEvent.emit("已复制 S3 URI: ${track.fullS3Uri}")
+            } else {
+                _toastEvent.emit("复制 S3 URI 失败：剪贴板不可用")
+            }
         }
     }
 
@@ -1638,43 +1792,22 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         usePathStyle: Boolean = false,
         useSsl: Boolean = true
     ) {
-        viewModelScope.launch {
-            val cleanEndpoint = endpoint.trim().removePrefix("https://").removePrefix("http://")
-            val authDesc = if (!accessKey.isNullOrBlank()) "AK/SK 签名 (V4)" else "匿名 / 公开访问"
-            val newBucket = S3Bucket(
-                bucketName = name.trim(),
-                endpoint = cleanEndpoint,
-                region = region.trim().ifBlank { "us-east-1" },
-                provider = if (usePathStyle) "S3 兼容 (Path-Style)" else "标准 S3 协议",
-                latencyMs = (15..45).random(),
-                objectCount = 1,
-                storageSizeFormatted = "12.4 MB",
-                isMounted = true,
-                authType = authDesc,
-                usePathStyle = usePathStyle,
-                useSsl = useSsl,
-                accessKey = accessKey?.takeIf { it.isNotBlank() }
-            )
-            repository.addBucket(newBucket)
-
-            val initialTrack = S3AudioTrack(
-                bucketName = name.trim(),
-                key = "podcasts/2025-season/ep04-live/${name.trim()}_test_stream.flac",
-                title = "${name.trim()}_stream_track.flac",
-                artistOrProject = "S3 协议节点: $cleanEndpoint",
-                format = "FLAC",
-                sampleRate = "96kHz / 24-bit",
-                channels = "2.0 Stereo",
-                sizeBytes = 13002342L,
-                durationMs = 192000L,
-                etag = "\"${System.currentTimeMillis().toString(16)}s3hash\"",
-                storageClass = if (usePathStyle) "S3_COMPATIBLE" else "STANDARD",
-                streamUrl = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3"
-            )
-            repository.addTrack(initialTrack)
-            _selectedBucketName.value = name.trim()
-            _toastEvent.emit("已挂载 S3 存储桶: ${name.trim()}")
-        }
+        val cleanName = name.trim()
+        val cleanEndpoint = endpoint.trim().removePrefix("https://").removePrefix("http://").trimEnd('/')
+        val cleanRegion = region.trim().ifBlank { "us-east-1" }
+        val isPublic = accessKey.isNullOrBlank() || secretKey.isNullOrBlank()
+        saveAndRestartSync(
+            bucketName = cleanName,
+            prefix = "/",
+            endpoint = cleanEndpoint,
+            region = cleanRegion,
+            accessKeyId = accessKey?.trim().orEmpty(),
+            secretAccessKey = secretKey?.trim().orEmpty(),
+            sessionToken = "",
+            usePathStyle = usePathStyle,
+            isTlsEncrypted = useSsl,
+            isPublicAccess = isPublic
+        )
     }
 
     override fun onCleared() {

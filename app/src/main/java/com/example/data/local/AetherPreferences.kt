@@ -22,17 +22,36 @@ class AetherPreferences(context: Context) {
         get() = prefs.getString("region", "us-east-1") ?: "us-east-1"
         set(value) = prefs.edit().putString("region", value).apply()
 
+    private fun getSecureString(key: String): String {
+        val raw = prefs.getString(key, "") ?: ""
+        if (raw.isEmpty()) return ""
+        val decrypted = SecureCredentialCipher.decrypt(raw)
+        // Auto-migrate legacy plaintext credentials to encrypted format
+        if (!SecureCredentialCipher.isEncrypted(raw) && decrypted.isNotEmpty()) {
+            val encrypted = SecureCredentialCipher.encrypt(decrypted)
+            if (encrypted != raw) {
+                prefs.edit().putString(key, encrypted).apply()
+            }
+        }
+        return decrypted
+    }
+
+    private fun putSecureString(key: String, value: String) {
+        val stored = if (value.isEmpty()) "" else SecureCredentialCipher.encrypt(value)
+        prefs.edit().putString(key, stored).apply()
+    }
+
     var accessKeyId: String
-        get() = prefs.getString("accessKeyId", "") ?: ""
-        set(value) = prefs.edit().putString("accessKeyId", value).apply()
+        get() = getSecureString("accessKeyId")
+        set(value) = putSecureString("accessKeyId", value)
 
     var secretAccessKey: String
-        get() = prefs.getString("secretAccessKey", "") ?: ""
-        set(value) = prefs.edit().putString("secretAccessKey", value).apply()
+        get() = getSecureString("secretAccessKey")
+        set(value) = putSecureString("secretAccessKey", value)
 
     var sessionToken: String
-        get() = prefs.getString("sessionToken", "") ?: ""
-        set(value) = prefs.edit().putString("sessionToken", value).apply()
+        get() = getSecureString("sessionToken")
+        set(value) = putSecureString("sessionToken", value)
 
     var usePathStyle: Boolean
         get() = prefs.getBoolean("usePathStyle", false)

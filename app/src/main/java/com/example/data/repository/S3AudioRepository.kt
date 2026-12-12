@@ -1,6 +1,5 @@
 package com.example.data.repository
 
-import com.example.data.SampleData
 import com.example.data.local.S3BucketDao
 import com.example.data.local.S3TrackDao
 import com.example.data.model.S3AudioTrack
@@ -10,8 +9,6 @@ import com.example.data.remote.S3RemoteService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class S3AudioRepository(
@@ -44,6 +41,14 @@ class S3AudioRepository(
 
     suspend fun toggleCacheLocally(id: Long, current: Boolean) = withContext(Dispatchers.IO) {
         trackDao.setCachedLocally(id, !current)
+    }
+
+    suspend fun setCachedLocally(id: Long, isCached: Boolean) = withContext(Dispatchers.IO) {
+        trackDao.setCachedLocally(id, isCached)
+    }
+
+    suspend fun clearAllCachedFlags() = withContext(Dispatchers.IO) {
+        trackDao.clearAllCachedFlags()
     }
 
     suspend fun addBucket(bucket: S3Bucket) = withContext(Dispatchers.IO) {
@@ -92,8 +97,11 @@ class S3AudioRepository(
         val allTracks = mutableListOf<S3AudioTrack>()
         val allCommonPrefixes = mutableSetOf<String>()
         var currentToken: String? = continuationToken
+        var currentMarker: String? = null
+        val seenCursors = mutableSetOf<String>()
         var isTruncated = false
         var pagesFetched = 0
+        var lastLatencyMs = 0
 
         try {
             do {
@@ -108,6 +116,7 @@ class S3AudioRepository(
                     secretAccessKey = secretAccessKey,
                     sessionToken = sessionToken,
                     continuationToken = currentToken,
+                    marker = currentMarker,
                     usePathStyle = usePathStyle,
                     useTls = useTls,
                     isPublicAccess = isPublicAccess,
@@ -123,21 +132,37 @@ class S3AudioRepository(
                 }
 
                 val listResult = pageResult.getOrThrow()
+                lastLatencyMs = listResult.latencyMs
                 allTracks.addAll(listResult.tracks)
                 allCommonPrefixes.addAll(listResult.commonPrefixes)
 
                 isTruncated = listResult.isTruncated
-                currentToken = if (isTruncated && !listResult.nextContinuationToken.isNullOrBlank()) {
-                    listResult.nextContinuationToken
+                val nextToken = listResult.nextContinuationToken?.takeIf { it.isNotBlank() }
+                val nextMarker = listResult.nextMarker?.takeIf { it.isNotBlank() }
+
+                if (!isTruncated) {
+                    currentToken = null
+                    currentMarker = null
+                } else if (nextToken != null && seenCursors.add("ct:$nextToken")) {
+                    currentToken = nextToken
+                    currentMarker = null
+                } else if (nextMarker != null && seenCursors.add("mk:$nextMarker")) {
+                    currentToken = null
+                    currentMarker = nextMarker
                 } else {
-                    null
+                    // Prevent infinite loop if an S3-compatible server repeats the same cursor
+                    currentToken = null
+                    currentMarker = null
                 }
-            } while (currentToken != null && pagesFetched < maxPages)
+            } while ((currentToken != null || currentMarker != null) && pagesFetched < maxPages)
+
+            // Deduplicate tracks by bucket+key across pages
+            val uniqueTracks = allTracks.distinctBy { "${it.bucketName}:${it.key}" }
 
             // Save real tracks into local database, preserving local status like favorite and cached
-            if (allTracks.isNotEmpty()) {
+            if (uniqueTracks.isNotEmpty()) {
                 val existingMap = trackDao.getAllTracksList().associateBy { "${it.bucketName}:${it.key}" }
-                val merged = allTracks.map { remoteTrack ->
+                val merged = uniqueTracks.map { remoteTrack ->
                     val existing = existingMap["${remoteTrack.bucketName}:${remoteTrack.key}"]
                     if (existing != null) {
                         remoteTrack.copy(
@@ -154,10 +179,12 @@ class S3AudioRepository(
 
             Result.success(
                 S3ListResult(
-                    tracks = allTracks,
+                    tracks = uniqueTracks,
                     commonPrefixes = allCommonPrefixes.toList().distinct(),
                     isTruncated = isTruncated,
-                    nextContinuationToken = currentToken
+                    nextContinuationToken = currentToken,
+                    nextMarker = currentMarker,
+                    latencyMs = lastLatencyMs
                 )
             )
         } catch (e: Exception) {

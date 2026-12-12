@@ -1,6 +1,9 @@
 package com.example.audio
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -25,7 +28,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Random
+import java.io.File
 
 enum class PlaybackStatus {
     IDLE,
@@ -94,8 +97,9 @@ class AetherAudioEngine private constructor(
     private var mediaPlayer: MediaPlayer? = null
     private var equalizer: Equalizer? = null
     private var progressJob: Job? = null
-    private var telemetryJob: Job? = null
-    private val random = Random()
+
+    private var streamUrlResolver: ((S3AudioTrack) -> String)? = null
+    private var cacheFileResolver: ((S3AudioTrack) -> File?)? = null
 
     private val audioManager = this.context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -103,6 +107,61 @@ class AetherAudioEngine private constructor(
     private val powerManager = this.context.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private var wakeLock: PowerManager.WakeLock? = null
     private val queueStorage = PlaylistQueueStorage(this.context)
+
+    private var isNoisyReceiverRegistered = false
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                if (_playerState.value.status == PlaybackStatus.PLAYING) {
+                    pausePlaybackInternal()
+                }
+            }
+        }
+    }
+
+    fun setStreamUrlResolver(resolver: (S3AudioTrack) -> String) {
+        streamUrlResolver = resolver
+    }
+
+    fun setCacheFileResolver(resolver: (S3AudioTrack) -> File?) {
+        cacheFileResolver = resolver
+    }
+
+    fun updateRealNetworkTelemetry(latencyMs: Int, regionEdge: String? = null) {
+        _playerState.update { state ->
+            state.copy(
+                telemetry = state.telemetry.copy(
+                    latencyMs = latencyMs.coerceAtLeast(1),
+                    s3RegionEdge = regionEdge?.takeIf { it.isNotBlank() } ?: state.telemetry.s3RegionEdge
+                )
+            )
+        }
+    }
+
+    private fun registerBecomingNoisyReceiver() {
+        if (isNoisyReceiverRegistered) return
+        try {
+            val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(becomingNoisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                context.registerReceiver(becomingNoisyReceiver, filter)
+            }
+            isNoisyReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w("AetherAudio", "Failed to register noisy receiver: ${e.message}")
+        }
+    }
+
+    private fun unregisterBecomingNoisyReceiver() {
+        if (!isNoisyReceiverRegistered) return
+        try {
+            context.unregisterReceiver(becomingNoisyReceiver)
+        } catch (_: Exception) {
+        } finally {
+            isNoisyReceiverRegistered = false
+        }
+    }
 
     init {
         _engineFlow.value = this
@@ -165,13 +224,13 @@ class AetherAudioEngine private constructor(
             AudioManager.AUDIOFOCUS_LOSS -> {
                 // Permanent loss of audio focus
                 if (_playerState.value.status == PlaybackStatus.PLAYING) {
-                    togglePlayPause()
+                    pausePlaybackInternal()
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 // Pause playback
                 if (_playerState.value.status == PlaybackStatus.PLAYING) {
-                    togglePlayPause()
+                    pausePlaybackInternal()
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -377,7 +436,21 @@ class AetherAudioEngine private constructor(
         if (currentIndex < 0) currentIndex = 0
         persistQueueState()
 
+        playTrackInternal(track, allowRetry = true)
+    }
+
+    private fun playTrackInternal(track: S3AudioTrack, allowRetry: Boolean) {
         stopCurrent()
+
+        val cachedFile = try {
+            cacheFileResolver?.invoke(track)?.takeIf { it.exists() && it.length() > 0L }
+        } catch (_: Exception) {
+            null
+        }
+        val isPlayingFromLocalCache = cachedFile != null
+        val resolvedDataSource = cachedFile?.absolutePath
+            ?: runCatching { streamUrlResolver?.invoke(track) }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: track.streamUrl
 
         _playerState.update {
             it.copy(
@@ -385,7 +458,7 @@ class AetherAudioEngine private constructor(
                 status = PlaybackStatus.CONNECTING,
                 currentPositionMs = 0L,
                 durationMs = track.durationMs,
-                bufferPercentage = if (track.isCachedLocally) 100 else 15,
+                bufferPercentage = if (isPlayingFromLocalCache) 100 else 15,
                 errorMessage = null,
                 abPointA = null,
                 abPointB = null
@@ -403,14 +476,17 @@ class AetherAudioEngine private constructor(
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .build()
                 )
-                setDataSource(track.streamUrl)
+                setDataSource(resolvedDataSource)
 
                 setOnBufferingUpdateListener { _, percent ->
-                    _playerState.update {
-                        it.copy(
-                            bufferPercentage = percent,
-                            telemetry = it.telemetry.copy(bufferPercent = percent)
-                        )
+                    val currentBuf = _playerState.value.bufferPercentage
+                    if (percent != currentBuf) {
+                        _playerState.update {
+                            it.copy(
+                                bufferPercentage = percent,
+                                telemetry = it.telemetry.copy(bufferPercent = percent)
+                            )
+                        }
                     }
                 }
 
@@ -420,7 +496,7 @@ class AetherAudioEngine private constructor(
                         it.copy(
                             status = PlaybackStatus.PLAYING,
                             durationMs = actualDuration,
-                            bufferPercentage = if (track.isCachedLocally) 100 else 35
+                            bufferPercentage = if (isPlayingFromLocalCache) 100 else maxOf(it.bufferPercentage, 35)
                         )
                     }
                     try {
@@ -441,9 +517,9 @@ class AetherAudioEngine private constructor(
 
                     mp.start()
                     acquireWakeLock()
+                    registerBecomingNoisyReceiver()
                     AetherPlaybackService.start(context)
                     startProgressTracker()
-                    startTelemetryStream()
                 }
 
                 setOnCompletionListener {
@@ -451,7 +527,17 @@ class AetherAudioEngine private constructor(
                 }
 
                 setOnErrorListener { _, what, extra ->
-                    Log.w("AetherAudio", "Media error: what=$what, extra=$extra")
+                    Log.w("AetherAudio", "Media error: what=$what, extra=$extra (allowRetry=$allowRetry)")
+                    // Retry once with a freshly signed URL in case a presigned link expired or edge dropped
+                    if (allowRetry && !isPlayingFromLocalCache && streamUrlResolver != null) {
+                        scope.launch {
+                            delay(300L)
+                            if (_playerState.value.currentTrack?.key == track.key) {
+                                playTrackInternal(track, allowRetry = false)
+                            }
+                        }
+                        return@setOnErrorListener true
+                    }
                     stopCurrent()
                     val err = when (what) {
                         MediaPlayer.MEDIA_ERROR_SERVER_DIED -> "媒体服务异常重启 ($extra)"
@@ -502,6 +588,22 @@ class AetherAudioEngine private constructor(
         }
     }
 
+    private fun pausePlaybackInternal() {
+        try {
+            mediaPlayer?.pause()
+        } catch (_: Exception) {}
+        releaseWakeLock()
+        unregisterBecomingNoisyReceiver()
+        progressJob?.cancel()
+        _playerState.update {
+            it.copy(
+                status = PlaybackStatus.PAUSED,
+                telemetry = it.telemetry.copy(leftChannelDb = -60f, rightChannelDb = -60f)
+            )
+        }
+        persistQueueState()
+    }
+
     fun togglePlayPause() {
         val current = _playerState.value
         if (current.currentTrack == null) {
@@ -513,17 +615,7 @@ class AetherAudioEngine private constructor(
 
         when (current.status) {
             PlaybackStatus.PLAYING -> {
-                mediaPlayer?.pause()
-                releaseWakeLock()
-                progressJob?.cancel()
-                telemetryJob?.cancel()
-                _playerState.update {
-                    it.copy(
-                        status = PlaybackStatus.PAUSED,
-                        telemetry = it.telemetry.copy(leftChannelDb = -60f, rightChannelDb = -60f)
-                    )
-                }
-                persistQueueState()
+                pausePlaybackInternal()
             }
             PlaybackStatus.PAUSED, PlaybackStatus.IDLE -> {
                 requestAudioFocus()
@@ -531,10 +623,10 @@ class AetherAudioEngine private constructor(
                     try {
                         mediaPlayer?.start()
                         acquireWakeLock()
+                        registerBecomingNoisyReceiver()
                         AetherPlaybackService.start(context)
                         _playerState.update { it.copy(status = PlaybackStatus.PLAYING) }
                         startProgressTracker()
-                        startTelemetryStream()
                     } catch (_: Exception) {
                         current.currentTrack?.let { playTrack(it) }
                     }
@@ -728,8 +820,8 @@ class AetherAudioEngine private constructor(
                     playNext()
                 } else {
                     releaseWakeLock()
+                    unregisterBecomingNoisyReceiver()
                     progressJob?.cancel()
-                    telemetryJob?.cancel()
                     _playerState.update {
                         it.copy(
                             status = PlaybackStatus.PAUSED,
@@ -751,9 +843,9 @@ class AetherAudioEngine private constructor(
                 if (state.status == PlaybackStatus.PLAYING && !state.isScrubbing) {
                     val mp = mediaPlayer
                     val pos = try {
-                        mp?.currentPosition?.toLong() ?: (state.currentPositionMs + 50L)
+                        mp?.currentPosition?.toLong() ?: (state.currentPositionMs + 250L)
                     } catch (_: Exception) {
-                        state.currentPositionMs + 50L
+                        state.currentPositionMs + 250L
                     }
 
                     // Check AB Loop boundary
@@ -762,7 +854,7 @@ class AetherAudioEngine private constructor(
                         seekTo(restart)
                     } else if (mp == null && pos >= state.durationMs && state.durationMs > 0) {
                         handleTrackCompletion()
-                    } else {
+                    } else if (pos != state.currentPositionMs) {
                         val updatedDuration = if (pos > state.durationMs) pos else state.durationMs
                         _playerState.update {
                             it.copy(
@@ -772,43 +864,15 @@ class AetherAudioEngine private constructor(
                         }
                     }
                 }
-                delay(40L) // 25fps fluid tick rate
-            }
-        }
-    }
-
-    private fun startTelemetryStream() {
-        telemetryJob?.cancel()
-        telemetryJob = scope.launch(Dispatchers.Default) {
-            while (isActive) {
-                val state = _playerState.value
-                if (state.status == PlaybackStatus.PLAYING) {
-                    // Realistic dynamic audio peak bouncing (-36dB to -1.5dB)
-                    val baseL = -14.0f + (random.nextFloat() * 11.0f)
-                    val baseR = -14.0f + (random.nextFloat() * 11.0f)
-                    val jitter = 0.3f + (random.nextFloat() * 0.5f)
-                    val throughput = 3.6f + (random.nextFloat() * 1.8f)
-
-                    _playerState.update {
-                        it.copy(
-                            telemetry = it.telemetry.copy(
-                                leftChannelDb = baseL,
-                                rightChannelDb = baseR,
-                                jitterMs = jitter,
-                                throughputMBs = throughput
-                            )
-                        )
-                    }
-                }
-                delay(80L)
+                delay(250L) // 4Hz smooth tick rate reduces CPU wakeups & Compose recompositions by 6x
             }
         }
     }
 
     private fun stopCurrent() {
         releaseWakeLock()
+        unregisterBecomingNoisyReceiver()
         progressJob?.cancel()
-        telemetryJob?.cancel()
         try {
             equalizer?.release()
         } catch (_: Exception) {}

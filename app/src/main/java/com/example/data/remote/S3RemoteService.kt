@@ -24,7 +24,9 @@ data class S3ListResult(
     val tracks: List<S3AudioTrack>,
     val commonPrefixes: List<String>,
     val isTruncated: Boolean,
-    val nextContinuationToken: String?
+    val nextContinuationToken: String?,
+    val nextMarker: String? = null,
+    val latencyMs: Int = 0
 )
 
 class S3RemoteService(
@@ -51,6 +53,7 @@ class S3RemoteService(
         secretAccessKey: String = "",
         sessionToken: String = "",
         continuationToken: String? = null,
+        marker: String? = null,
         usePathStyle: Boolean = false,
         useTls: Boolean = true,
         isPublicAccess: Boolean = false,
@@ -68,6 +71,7 @@ class S3RemoteService(
 
             val queryParams = mutableListOf<Pair<String, String>>()
             if (!continuationToken.isNullOrBlank()) queryParams.add("continuation-token" to continuationToken)
+            if (!marker.isNullOrBlank()) queryParams.add("marker" to marker)
             if (delimiter.isNotBlank()) queryParams.add("delimiter" to delimiter)
             queryParams.add("list-type" to "2")
             if (cleanPrefix.isNotBlank()) queryParams.add("prefix" to cleanPrefix)
@@ -129,30 +133,33 @@ class S3RemoteService(
             }
 
             val request = requestBuilder.build()
-            val response = client.newCall(request).execute()
+            val startTime = System.currentTimeMillis()
+            client.newCall(request).execute().use { response ->
+                val elapsedMs = (System.currentTimeMillis() - startTime).toInt().coerceAtLeast(1)
+                if (!response.isSuccessful) {
+                    val errorBody = response.body?.string() ?: ""
+                    return@withContext Result.failure(
+                        Exception("S3 远端请求失败 [HTTP ${response.code}]: ${parseS3ErrorMessage(errorBody).ifBlank { response.message }}")
+                    )
+                }
 
-            if (!response.isSuccessful) {
-                val errorBody = response.body?.string() ?: ""
-                return@withContext Result.failure(
-                    Exception("S3 远端请求失败 [HTTP ${response.code}]: ${parseS3ErrorMessage(errorBody).ifBlank { response.message }}")
+                val xml = response.body?.string() ?: ""
+                val result = parseListObjectsV2Xml(
+                    xml = xml,
+                    bucketName = cleanBucket,
+                    endpoint = cleanEndpoint,
+                    usePathStyle = usePathStyle,
+                    useTls = useTls,
+                    region = region,
+                    accessKeyId = accessKeyId,
+                    secretAccessKey = secretAccessKey,
+                    sessionToken = sessionToken,
+                    isPublicAccess = isPublicAccess,
+                    allowedExtensions = allowedExtensions,
+                    latencyMs = elapsedMs
                 )
+                Result.success(result)
             }
-
-            val xml = response.body?.string() ?: ""
-            val result = parseListObjectsV2Xml(
-                xml = xml,
-                bucketName = cleanBucket,
-                endpoint = cleanEndpoint,
-                usePathStyle = usePathStyle,
-                useTls = useTls,
-                region = region,
-                accessKeyId = accessKeyId,
-                secretAccessKey = secretAccessKey,
-                sessionToken = sessionToken,
-                isPublicAccess = isPublicAccess,
-                allowedExtensions = allowedExtensions
-            )
-            Result.success(result)
         } catch (e: Exception) {
             Log.e("S3RemoteService", "Error listing S3 objects", e)
             Result.failure(e)
@@ -184,12 +191,14 @@ class S3RemoteService(
         secretAccessKey: String,
         sessionToken: String = "",
         isPublicAccess: Boolean = false,
-        allowedExtensions: Set<String>? = null
+        allowedExtensions: Set<String>? = null,
+        latencyMs: Int = 0
     ): S3ListResult {
         val tracks = mutableListOf<S3AudioTrack>()
         val commonPrefixes = mutableListOf<String>()
         var isTruncated = false
         var nextContinuationToken: String? = null
+        var nextMarker: String? = null
         val activeExtensions = allowedExtensions ?: audioExtensions
 
         val parser = Xml.newPullParser()
@@ -321,6 +330,11 @@ class S3RemoteService(
                                         nextContinuationToken = text
                                     }
                                 }
+                                "NextMarker" -> {
+                                    if (text.isNotBlank()) {
+                                        nextMarker = text
+                                    }
+                                }
                             }
                         }
                     }
@@ -334,7 +348,9 @@ class S3RemoteService(
             tracks = tracks,
             commonPrefixes = commonPrefixes.distinct(),
             isTruncated = isTruncated,
-            nextContinuationToken = nextContinuationToken
+            nextContinuationToken = nextContinuationToken,
+            nextMarker = nextMarker,
+            latencyMs = latencyMs
         )
     }
 

@@ -43,6 +43,9 @@ interface S3TrackDao {
     @Query("UPDATE s3_audio_tracks SET isCachedLocally = :isCached WHERE id = :id")
     suspend fun setCachedLocally(id: Long, isCached: Boolean)
 
+    @Query("UPDATE s3_audio_tracks SET isCachedLocally = 0")
+    suspend fun clearAllCachedFlags()
+
     @Query("DELETE FROM s3_audio_tracks WHERE id = :id")
     suspend fun deleteById(id: Long)
 
