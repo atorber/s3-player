@@ -49,7 +49,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -94,7 +93,6 @@ import com.example.ui.theme.TextLowContrast
 import com.example.ui.theme.TextMediumContrast
 import com.example.util.AppUpdateInfo
 import com.example.util.UpdateStatus
-import java.io.File
 
 @Composable
 fun SyncSettingsScreen(
@@ -132,10 +130,8 @@ fun SyncSettingsScreen(
     ) -> Unit,
     updateStatus: UpdateStatus = UpdateStatus.Idle,
     onCheckForUpdates: () -> Unit = {},
-    onStartUpdate: (AppUpdateInfo) -> Unit = {},
-    onCancelUpdate: () -> Unit = {},
+    onOpenReleasePage: (AppUpdateInfo) -> Unit = {},
     onDismissUpdate: () -> Unit = {},
-    onInstallApk: (File) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var bucketInput by remember { mutableStateOf(settings.currentBucketName) }
@@ -1228,27 +1224,19 @@ fun SyncSettingsScreen(
                                 )
                             }
                         }
-                        if (info.apkSize > 0) {
-                            val sizeMb = info.apkSize / (1024.0 * 1024.0)
-                            Text(
-                                text = "安装包体积: ${String.format("%.1f MB", sizeMb)}",
-                                fontSize = 11.sp,
-                                color = TextLowContrast
-                            )
-                        }
                     }
                 },
                 confirmButton = {
                     Button(
                         onClick = {
                             showUpdateDialog = false
-                            onStartUpdate(info)
+                            onOpenReleasePage(info)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = AwsAmber),
                         shape = RoundedCornerShape(8.dp)
                     ) {
                         Text(
-                            text = "立即更新",
+                            text = "前往更新",
                             fontWeight = FontWeight.Bold,
                             color = AetherVoid
                         )
@@ -1323,7 +1311,7 @@ fun SyncSettingsScreen(
             when (updateStatus) {
                 is UpdateStatus.Idle -> {
                     Text(
-                        text = "从 GitHub Releases 检查官方最新发布的安装包，并支持在应用内直接下载升级。",
+                        text = "从 GitHub Releases 检查官方最新版本，发现更新后可在系统浏览器中查看发布详情。",
                         fontSize = 11.sp,
                         color = TextMediumContrast,
                         lineHeight = 16.sp
@@ -1421,14 +1409,14 @@ fun SyncSettingsScreen(
                                 Text("重新检查", fontSize = 11.sp, color = TextHighContrast)
                             }
                             Button(
-                                onClick = { onStartUpdate(info) },
+                                onClick = { onOpenReleasePage(info) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(34.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = SurfaceContainerHigh),
                                 shape = RoundedCornerShape(6.dp)
                             ) {
-                                Text("重装当前包", fontSize = 11.sp, color = AwsAmber)
+                                Text("查看发布页", fontSize = 11.sp, color = AwsAmber)
                             }
                         }
                     }
@@ -1465,13 +1453,6 @@ fun SyncSettingsScreen(
                                     color = AwsAmber
                                 )
                             }
-                            if (info.apkSize > 0) {
-                                Text(
-                                    text = String.format("%.1f MB", info.apkSize / (1024.0 * 1024.0)),
-                                    fontSize = 10.sp,
-                                    color = TextLowContrast
-                                )
-                            }
                         }
 
                         if (info.releaseNotes.isNotBlank()) {
@@ -1499,126 +1480,15 @@ fun SyncSettingsScreen(
                                 Text("稍后再说", fontSize = 11.sp, color = TextLowContrast)
                             }
                             Button(
-                                onClick = { onStartUpdate(info) },
+                                onClick = { onOpenReleasePage(info) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(36.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = AwsAmber),
                                 shape = RoundedCornerShape(6.dp)
                             ) {
-                                Text("立即更新", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = AetherVoid)
+                                Text("前往更新", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = AetherVoid)
                             }
-                        }
-                    }
-                }
-
-                is UpdateStatus.Downloading -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(SurfaceContainerLowest)
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "正在下载更新包 (v${updateStatus.info.latestVersionName})...",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = ElectricCyan
-                            )
-                            val pct = (updateStatus.progress * 100).toInt()
-                            Text(
-                                text = "$pct%",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = ElectricCyan
-                            )
-                        }
-
-                        LinearProgressIndicator(
-                            progress = { updateStatus.progress },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = ElectricCyan,
-                            trackColor = SurfaceContainerHigh
-                        )
-
-                        val downloadedMb = updateStatus.downloadedBytes / (1024.0 * 1024.0)
-                        val totalMb = if (updateStatus.totalBytes > 0) updateStatus.totalBytes / (1024.0 * 1024.0) else 0.0
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = if (totalMb > 0) String.format("%.1f MB / %.1f MB", downloadedMb, totalMb)
-                                       else String.format("%.1f MB", downloadedMb),
-                                fontSize = 10.sp,
-                                color = TextLowContrast
-                            )
-                            Text(
-                                text = "取消",
-                                fontSize = 11.sp,
-                                color = StatusRed,
-                                modifier = Modifier.clickable { onCancelUpdate() }
-                            )
-                        }
-                    }
-                }
-
-                is UpdateStatus.ReadyToInstall -> {
-                    val apkFile = updateStatus.apkFile
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(SurfaceContainerLowest)
-                            .border(1.dp, StatusGreen.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = null,
-                                tint = StatusGreen,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "安装包已下载完成",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = StatusGreen
-                            )
-                        }
-                        Text(
-                            text = "如系统安装器未自动调起或被关闭，请点击下方按钮手动完成升级：",
-                            fontSize = 11.sp,
-                            color = TextMediumContrast
-                        )
-                        Button(
-                            onClick = { onInstallApk(apkFile) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(38.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = StatusGreen),
-                            shape = RoundedCornerShape(6.dp)
-                        ) {
-                            Text(
-                                text = "立即安装升级",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
                         }
                     }
                 }

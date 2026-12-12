@@ -132,20 +132,12 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         appUpdateManager.checkForUpdates()
     }
 
-    fun startAppUpdate(info: com.example.util.AppUpdateInfo) {
-        appUpdateManager.startDownload(info)
-    }
-
-    fun cancelAppUpdate() {
-        appUpdateManager.cancelDownload()
+    fun openAppUpdatePage(info: com.example.util.AppUpdateInfo) {
+        appUpdateManager.openReleasePage(info)
     }
 
     fun dismissAppUpdate() {
         appUpdateManager.dismissUpdate()
-    }
-
-    fun installDownloadedApk(apkFile: java.io.File) {
-        appUpdateManager.installApk(apkFile)
     }
 
     // Recursive scan toggle in browser (false = strict tier-by-tier navigation)
